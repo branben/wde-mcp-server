@@ -8,7 +8,12 @@
 //!   * `wde-mcp-stdio` — stdio (for MCP Inspector CLI / desktop clients)
 //!   * `wde-mcp-http`  — streamable HTTP on 127.0.0.1:3001/mcp (for Inspector web UI)
 
-use std::{collections::HashMap, fs, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use rmcp::{
     ErrorData as McpError, ServerHandler,
@@ -18,9 +23,9 @@ use rmcp::{
         SkillsListResult,
     },
     model::{
-        CallToolResult, ContentBlock, Implementation, InitializeResult, PaginatedRequestParams,
-        ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-        Resource, ResourceContents, ServerCapabilities,
+        CallToolResult, ContentBlock, Implementation, InitializeResult, ListResourcesResult,
+        PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams, ReadResourceResponse,
+        ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
     },
     schemars,
     service::{RequestContext, RoleServer},
@@ -46,11 +51,27 @@ pub struct WdeServer {
     flat_files: Arc<HashMap<String, Vec<u8>>>,
     /// skill root URI -> pre-built resource list for O(1) directory_read
     dir_resources: Arc<HashMap<String, Vec<Resource>>>,
+    /// When set, `worst_day_ever_assess` may only inspect paths inside one of
+    /// these roots. `None` means unrestricted — appropriate for the stdio
+    /// transport, whose spawning parent process is trusted.
+    allowed_roots: Option<Arc<Vec<PathBuf>>>,
 }
 
 impl WdeServer {
     /// Build the server from a root directory that contains `worst-day-ever/`.
+    ///
+    /// The assessment tool is unrestricted. Use
+    /// [`WdeServer::from_root_with_allowed_roots`] to confine it.
     pub fn from_root(root: impl AsRef<Path>) -> Result<Self, std::io::Error> {
+        Self::from_root_with_allowed_roots(root, None)
+    }
+
+    /// Build the server, optionally restricting which project directories the
+    /// assessment tool may inspect.
+    pub fn from_root_with_allowed_roots(
+        root: impl AsRef<Path>,
+        allowed_roots: Option<Vec<PathBuf>>,
+    ) -> Result<Self, std::io::Error> {
         let root = root.as_ref();
         let (skills, skill_files) = Self::discover_skills(root)?;
 
@@ -73,7 +94,39 @@ impl WdeServer {
             skills: Arc::new(skills),
             flat_files: Arc::new(flat_files),
             dir_resources: Arc::new(dir_resources),
+            allowed_roots: allowed_roots.map(Arc::new),
         })
+    }
+
+    /// True when the assessment tool may inspect `path`.
+    ///
+    /// With no allowlist configured this is unrestricted. With one, both the
+    /// candidate and the roots are canonicalized first, so `..` segments and
+    /// symlinks cannot escape a permitted root.
+    pub fn project_path_is_allowed(&self, path: &Path) -> bool {
+        let Some(roots) = &self.allowed_roots else {
+            return true;
+        };
+        let Ok(candidate) = path.canonicalize() else {
+            return false;
+        };
+        roots.iter().any(|root| {
+            root.canonicalize()
+                .map(|allowed| candidate.starts_with(&allowed))
+                .unwrap_or(false)
+        })
+    }
+
+    /// A human-readable list of the allowed roots, for error messages.
+    fn allowed_roots_display(&self) -> String {
+        match &self.allowed_roots {
+            None => "(unrestricted)".to_string(),
+            Some(roots) => roots
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+        }
     }
 
     /// Discover every `SKILL.md` under `root` and index its sibling files.
@@ -248,6 +301,112 @@ pub struct AssessParams {
     pub project_name: Option<String>,
 }
 
+/// Structured result of an assessment.
+///
+/// This mirrors the markdown report and is advertised to clients as the tool's
+/// `outputSchema`; the tool therefore MUST return it as `structuredContent`.
+#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
+pub struct AssessOutput {
+    /// Human-readable project name.
+    pub project_name: String,
+    /// Absolute path that was assessed.
+    pub project_path: String,
+    /// URI of the skill describing the assessment workflow.
+    pub skill_uri: String,
+    /// Number of source files found.
+    pub source_files: usize,
+    /// Number of Python source files found.
+    pub python_files: usize,
+    /// Number of JavaScript/TypeScript source files found.
+    pub js_ts_files: usize,
+    /// Number of Rust source files found.
+    pub rust_files: usize,
+    /// Directories that look like test suites.
+    pub test_dirs: Vec<String>,
+    /// Probable entry points.
+    pub entry_points: Vec<String>,
+    /// Suggested sandbox target for the assessment.
+    pub test_hook: String,
+    /// The adversarial dimensions to execute, in order.
+    pub dimensions: Vec<String>,
+    /// Non-negotiable safeguards for the assessment run.
+    pub safeguards: Vec<String>,
+}
+
+/// The adversarial dimensions the assessment covers, in execution order.
+const DIMENSIONS: [&str; 8] = [
+    "Input Boundary",
+    "State Machine Torture",
+    "Temporal/Timing",
+    "AuthN/Z Shadow",
+    "Data Integrity Cascade",
+    "Concurrent Load",
+    "External Dependency Failure",
+    "Brownfield Log Mining",
+];
+
+/// Non-negotiable safeguards for an assessment run.
+const SAFEGUARDS: [&str; 6] = [
+    "no real data",
+    "no secrets",
+    "sandboxed execution",
+    "no external calls",
+    "bounded 30s/flow",
+    "no mutation side effects",
+];
+
+/// Render a list of labels as a numbered markdown list.
+fn numbered_list(items: &[&str]) -> String {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| format!("{}. {}", i + 1, item))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The MIME type for a resource, inferred from its file extension.
+///
+/// A hardcoded `text/markdown` mislabels JSON, SVG and Python resources and
+/// tells the client the wrong thing about the bytes it is about to parse.
+pub fn mime_for_uri(uri: &str) -> &'static str {
+    let file = uri.rsplit('/').next().unwrap_or(uri);
+    let Some((_, ext)) = file.rsplit_once('.') else {
+        return "text/markdown";
+    };
+    match ext.to_ascii_lowercase().as_str() {
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "csv" => "text/csv",
+        "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" => "text/javascript",
+        "py" => "text/x-python",
+        "rs" => "text/x-rust",
+        "sh" | "bash" => "text/x-shellscript",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "txt" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        _ => "text/markdown",
+    }
+}
+
+/// Read a colon-separated list of allowed roots from an environment variable.
+///
+/// Returns `None` when the variable is unset or holds no entries, so the
+/// caller can decide its own default.
+pub fn allowed_roots_from_env(var: &str) -> Option<Vec<PathBuf>> {
+    let raw = std::env::var(var).ok()?;
+    let roots: Vec<PathBuf> = raw
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    (!roots.is_empty()).then_some(roots)
+}
+
 #[tool_router]
 impl WdeServer {
     /// Run the Worst-Day-Ever adversarial assessment workflow against a project.
@@ -255,7 +414,9 @@ impl WdeServer {
         name = "worst_day_ever_assess",
         description = "Run the Worst-Day-Ever adversarial stress-test workflow against a project. \
                        Returns the WDE skill's dimension checklist, safeguards, and a per-project \
-                       reconnaissance summary (language mix, entry points, test hooks)."
+                       reconnaissance summary (language mix, entry points, test hooks).",
+        annotations(title = "Worst-Day-Ever assessment", read_only_hint = true),
+        output_schema = rmcp::handler::server::tool::schema_for_output::<AssessOutput>()
     )]
     fn worst_day_ever_assess(
         &self,
@@ -274,6 +435,16 @@ impl WdeServer {
         if !path.is_dir() {
             return Err(McpError::invalid_params(
                 format!("project_path is not a directory: {}", project_path),
+                None,
+            ));
+        }
+        if !self.project_path_is_allowed(path) {
+            return Err(McpError::invalid_params(
+                format!(
+                    "project_path is outside the allowed roots: {}. Allowed roots: {}",
+                    project_path,
+                    self.allowed_roots_display()
+                ),
                 None,
             ));
         }
@@ -301,15 +472,13 @@ impl WdeServer {
              - Entry points: {entries}\n\
              - Test hook: {hook}\n\n\
              ## Dimensions to execute (in order)\n\n\
-             1. Input Boundary  2. State Machine Torture  3. Temporal/Timing\n\
-             4. AuthN/Z Shadow  5. Data Integrity Cascade  6. Concurrent Load\n\
-             7. External Dependency Failure  8. Brownfield Log Mining\n\n\
+             {dimensions}\n\n\
              ## Safeguards (non-negotiable)\n\n\
-             no real data · no secrets · sandboxed execution · no external calls ·\n\
-             bounded 30s/flow · no mutation side effects\n\n\
+             {safeguards}\n\n\
              ## Next step\n\n\
-             Load the full skill at `{skill_uri}` (via `skills/get`) for the scenario\n\
-             generator, the standard `wde_results.json` schema, and the renderer CLI.",
+             Load the full skill at `{skill_uri}` (via `resources/read`) for the scenario\n\
+             generator, the standard `wde_results.json` schema, and the renderer CLI.\n\
+             `skills/get` returns frontmatter only — the body needs `resources/read`.",
             name = name,
             p = project_path,
             skill_uri = skill_uri,
@@ -328,9 +497,34 @@ impl WdeServer {
                 recon.entry_points.join(", ")
             },
             hook = recon.test_hook,
+            dimensions = numbered_list(&DIMENSIONS),
+            safeguards = numbered_list(&SAFEGUARDS),
         );
 
-        Ok(CallToolResult::success(vec![ContentBlock::text(body)]))
+        let output = AssessOutput {
+            project_name: name.clone(),
+            project_path: project_path.clone(),
+            skill_uri: skill_uri.clone(),
+            source_files: recon.source_files,
+            python_files: recon.py,
+            js_ts_files: recon.js,
+            rust_files: recon.rust,
+            test_dirs: recon.test_dirs.clone(),
+            entry_points: recon.entry_points.clone(),
+            test_hook: recon.test_hook.clone(),
+            dimensions: DIMENSIONS.iter().map(|d| d.to_string()).collect(),
+            safeguards: SAFEGUARDS.iter().map(|s| s.to_string()).collect(),
+        };
+
+        // The tool declares an `outputSchema`, so the result MUST carry matching
+        // `structuredContent`. Keep the markdown report as the content block so
+        // a reader that ignores structured output still gets the narrative.
+        let mut result = CallToolResult::structured(
+            serde_json::to_value(&output)
+                .map_err(|e| McpError::internal_error(e.to_string(), None))?,
+        );
+        result.content = vec![ContentBlock::text(body)];
+        Ok(result)
     }
 }
 
@@ -419,24 +613,31 @@ impl WdeServer {
 // ServerHandler — tools (via #[tool_handler]) + skills (manual, SEP-2640)
 // ===========================================================================
 //
-// NOTE: `#[skill_handler]` on this branch expands to `.enable_skills()`, which
-// does NOT exist on `ServerCapabilitiesBuilder`. So we implement the skills
-// trait methods by hand (matching the compiling `skill_fs_server.rs` example)
-// and declare capabilities explicitly in `get_info`.
+// NOTE: the skills trait methods are implemented by hand here (matching the
+// compiling `skill_fs_server.rs` example) because `#[skill_handler]` on this
+// branch does not generate them. Capabilities, however, DO use the SDK helper
+// `enable_skills_extension()` — see `get_info` below.
 
 #[tool_handler]
 impl ServerHandler for WdeServer {
     fn get_info(&self) -> InitializeResult {
-        let mut caps = ServerCapabilities::builder().enable_tools().build();
-        // Advertise the SEP-2640 skills extension. The SDK has no dedicated
-        // `skills` field on ServerCapabilities on this branch, so it goes in
-        // the generic extension map (SEP-1724).
-        let mut ext = rmcp::model::ExtensionCapabilities::new();
-        ext.insert(
-            "io.modelcontextprotocol/skills".to_string(),
-            serde_json::Map::new(),
-        );
-        caps.extensions = Some(ext);
+        // Use the SDK helper rather than hand-rolling the extension map.
+        // `enable_skills_extension()` (rmcp 3.5.1,
+        // crates/rmcp/src/model/capabilities.rs:444) inserts the SEP-2640
+        // extension with `directoryRead: true`. The previous hand-rolled
+        // `serde_json::Map::new()` advertised the extension with NO content,
+        // so a client could not tell directory reads were supported.
+        //
+        // `enable_resources()` is required SEPARATELY: this revision of the SDK
+        // does not auto-add `resources` when the skills extension is declared,
+        // and this server implements `resources/read` (below) plus
+        // `resources/directory/read`. A spec-conformant client gates on the
+        // declared capability, so omitting it made the skill body unreachable.
+        let caps = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .enable_skills_extension()
+            .build();
 
         InitializeResult::new(caps)
             .with_server_info(Implementation::new(
@@ -445,7 +646,9 @@ impl ServerHandler for WdeServer {
             ))
             .with_instructions(
                 "Worst-Day-Ever adversarial stress-testing. Call `worst_day_ever_assess` \
-                 with a project path, and read the skill at skill://worst-day-ever/SKILL.md.",
+                 with a project path, then read the skill at \
+                 skill://worst-day-ever/SKILL.md via `resources/read` — `skills/get` \
+                 returns frontmatter only, not the skill body.",
             )
     }
 
@@ -513,6 +716,28 @@ impl ServerHandler for WdeServer {
         Ok(result)
     }
 
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        // `resources/list` must agree with `resources/read`. The server declares
+        // the `resources` capability, so a client that enumerates must actually
+        // receive the skill files instead of an empty catalogue — otherwise it
+        // concludes there is nothing to read and never loads the skill body.
+        let mut seen = HashSet::new();
+        let mut all: Vec<Resource> = Vec::new();
+        for children in self.dir_resources.values() {
+            for resource in children {
+                if seen.insert(resource.uri.clone()) {
+                    all.push(resource.clone());
+                }
+            }
+        }
+        all.sort_by(|a, b| a.uri.cmp(&b.uri));
+        Ok(ListResourcesResult::with_all_items(all))
+    }
+
     async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
@@ -525,7 +750,7 @@ impl ServerHandler for WdeServer {
         // Detect binary content and return base64 for non-UTF-8 files.
         let contents = if let Ok(text) = std::str::from_utf8(bytes) {
             ResourceContents::text(text.to_string(), request.uri.clone())
-                .with_mime_type("text/markdown")
+                .with_mime_type(mime_for_uri(&request.uri))
         } else {
             ResourceContents::blob(
                 base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),

@@ -62,6 +62,11 @@ impl ServerHandle {
     /// Send a JSON-RPC request and return the response body as a string.
     /// Carries the session ID from the initialize response if we have one.
     fn call(&self, body: &str) -> String {
+        self.call_with_headers(body, &[]).1
+    }
+
+    /// Send a JSON-RPC request with extra headers; returns (status, body).
+    fn call_with_headers(&self, body: &str, extra: &[(&str, &str)]) -> (u16, String) {
         let client = reqwest::blocking::Client::new();
         let mut req = client
             .post(self.url())
@@ -71,10 +76,17 @@ impl ServerHandle {
         if let Some(sid) = self.session_id.lock().unwrap().as_ref() {
             req = req.header("mcp-session-id", sid);
         }
-        req.send()
-            .unwrap_or_else(|e| panic!("HTTP request failed: {e}"))
+        for (name, value) in extra {
+            req = req.header(*name, *value);
+        }
+        let resp = req
+            .send()
+            .unwrap_or_else(|e| panic!("HTTP request failed: {e}"));
+        let status = resp.status().as_u16();
+        let text = resp
             .text()
-            .unwrap_or_else(|e| panic!("failed to read response body: {e}"))
+            .unwrap_or_else(|e| panic!("failed to read response body: {e}"));
+        (status, text)
     }
 }
 
@@ -130,9 +142,21 @@ fn initialize(server: &ServerHandle) {
     let v = parse_json(&text);
     assert_eq!(v["jsonrpc"], "2.0", "jsonrpc field");
     assert_eq!(v["id"], 1, "id echoes");
+    // The extension must be advertised AND must carry `directoryRead: true`.
+    // A presence-only check passes on an empty `{}`, which is exactly the bug
+    // this assertion previously codified — assert the CONTENT, not the key.
+    assert_eq!(
+        v["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]["directoryRead"]
+            .as_bool(),
+        Some(true),
+        "skills extension must declare directoryRead: true (not an empty object); got: {v}"
+    );
+    // The server implements `resources/read` and `resources/directory/read`,
+    // so it MUST declare the `resources` capability or a spec-conformant
+    // client will never read the skill body.
     assert!(
-        !v["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"].is_null(),
-        "skills extension must be advertised in capabilities.extensions (Option D); got: {v}"
+        !v["result"]["capabilities"]["resources"].is_null(),
+        "server implements resources/read, so capabilities.resources MUST be declared; got: {v}"
     );
 }
 
@@ -172,7 +196,21 @@ fn full_agent_loop_over_http() {
         resources.len()
     );
 
-    // 3. resources/read → read the skill body
+    // 3. resources/list → the declared `resources` capability must be real.
+    // Enumeration has to be consistent with resources/read, otherwise a client
+    // that lists first sees an empty catalogue and never reads the skill.
+    let resp = server.call(r#"{"jsonrpc":"2.0","id":6,"method":"resources/list","params":{}}"#);
+    let v = parse_json(&resp);
+    let listed = v["result"]["resources"]
+        .as_array()
+        .expect("resources array from resources/list");
+    assert!(
+        listed.len() >= 10,
+        "resources/list must enumerate the skill files, not return empty; got {}",
+        listed.len()
+    );
+
+    // 4. resources/read → read the skill body
     let resp = server.call(r#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"skill://worst-day-ever/SKILL.md"}}"#);
     let v = parse_json(&resp);
     let text = v["result"]["contents"][0]["text"]
@@ -184,11 +222,204 @@ fn full_agent_loop_over_http() {
         text
     );
 
-    // 4. tools/call → the assessment tool
-    let resp = server.call(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"worst_day_ever_assess","arguments":{"project_path":"/Users/brandonbennett/dev/wde-mcp-server"}}}"#);
+    // 5. tools/call → the assessment tool.
+    // CARGO_MANIFEST_DIR so the path resolves on any machine and in CI — the
+    // old hardcoded absolute path does not exist elsewhere, so
+    // the tool errored and the assertion below proved nothing.
+    let resp = server.call(&format!(
+        r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"worst_day_ever_assess","arguments":{{"project_path":"{}"}}}}}}"#,
+        env!("CARGO_MANIFEST_DIR")
+    ));
+    let v = parse_json(&resp);
+    // A JSON-RPC error response carries v["error"] and NO v["result"]. Asserting
+    // only inside v["result"] made this test pass when the tool FAILED.
+    assert!(
+        v["error"].is_null(),
+        "tools/call must not return a JSON-RPC error; got: {v}"
+    );
+    assert_eq!(
+        v["result"]["isError"].as_bool(),
+        Some(false),
+        "tools/call should succeed (isError must be false); got: {v}"
+    );
+}
+
+/// A failing tools/call must surface as a JSON-RPC error carrying NO result,
+/// and the assertion shape used above must be able to see that failure.
+#[test]
+fn tools_call_with_missing_project_path_is_a_jsonrpc_error() {
+    let server = ServerHandle::start();
+    initialize(&server);
+    notify_initialized(&server);
+
+    let resp = server.call(
+        r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"worst_day_ever_assess","arguments":{"project_path":"/definitely/not/here"}}}"#,
+    );
     let v = parse_json(&resp);
     assert!(
-        !v["result"]["isError"].as_bool().unwrap_or(false),
-        "tools/call should succeed; got: {v}"
+        !v["error"].is_null(),
+        "a missing project_path must be reported as a JSON-RPC error; got: {v}"
+    );
+    assert!(
+        v["result"].is_null(),
+        "an error response must not carry a result; got: {v}"
+    );
+}
+
+/// The 2026-07-28 spec says servers MUST validate the `Origin` header and
+/// MUST answer 403 Forbidden when it is present and invalid. rmcp leaves
+/// `allowed_origins` empty by default, which disables the check entirely.
+#[test]
+fn origin_header_is_validated() {
+    let server = ServerHandle::start();
+    initialize(&server);
+    notify_initialized(&server);
+
+    let body = r#"{"jsonrpc":"2.0","id":10,"method":"skills/list","params":{}}"#;
+
+    let (status, text) = server.call_with_headers(body, &[("Origin", "http://evil.example")]);
+    assert_eq!(
+        status, 403,
+        "a disallowed Origin must be refused with 403; got {status}: {text}"
+    );
+
+    // The server's own loopback origin (what the MCP Inspector sends) must
+    // still work — a check that rejects everything is not a fix.
+    let loopback = format!("http://127.0.0.1:{}", server.port);
+    let (status, text) = server.call_with_headers(body, &[("Origin", &loopback)]);
+    assert_eq!(
+        status, 200,
+        "the server's own loopback origin must be allowed; got {status}: {text}"
+    );
+}
+
+/// A tool that only reads MUST declare `readOnlyHint`, and a tool that
+/// declares an `outputSchema` MUST return `structuredContent`.
+#[test]
+fn tool_declares_annotations_and_output_schema() {
+    let server = ServerHandle::start();
+    initialize(&server);
+    notify_initialized(&server);
+
+    let resp = server.call(r#"{"jsonrpc":"2.0","id":11,"method":"tools/list","params":{}}"#);
+    let v = parse_json(&resp);
+    let tools = v["result"]["tools"].as_array().expect("tools array");
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == "worst_day_ever_assess")
+        .expect("worst_day_ever_assess tool");
+    assert_eq!(
+        tool["annotations"]["readOnlyHint"].as_bool(),
+        Some(true),
+        "the assessment only reads the filesystem; got: {tool}"
+    );
+    assert_eq!(
+        tool["outputSchema"]["type"], "object",
+        "a tool with an output schema MUST declare a JSON-Schema object; got: {tool}"
+    );
+}
+
+#[test]
+fn tool_result_carries_structured_content() {
+    let server = ServerHandle::start();
+    initialize(&server);
+    notify_initialized(&server);
+
+    let resp = server.call(&format!(
+        r#"{{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{{"name":"worst_day_ever_assess","arguments":{{"project_path":"{}"}}}}}}"#,
+        env!("CARGO_MANIFEST_DIR")
+    ));
+    let v = parse_json(&resp);
+    assert!(v["error"].is_null(), "tools/call must not error; got: {v}");
+
+    let sc = &v["result"]["structuredContent"];
+    assert!(
+        !sc.is_null(),
+        "a tool that declares an outputSchema MUST return structuredContent; got: {v}"
+    );
+    assert_eq!(
+        sc["project_path"],
+        env!("CARGO_MANIFEST_DIR"),
+        "structuredContent must describe the assessed project; got: {sc}"
+    );
+    assert!(
+        sc["source_files"].is_number(),
+        "structuredContent must carry the reconnaissance numbers; got: {sc}"
+    );
+    assert!(
+        v["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Worst-Day-Ever"),
+        "the human-readable body must survive alongside structuredContent; got: {v}"
+    );
+
+    // The report must direct the agent to the method that actually returns the
+    // skill body, not `skills/get` which only returns frontmatter.
+    let body = v["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        body.contains("resources/read"),
+        "the assessment body must tell the agent to use `resources/read`;\
+         got: {body}"
+    );
+}
+
+/// A resource's MIME type must describe the file extension, not a hardcoded
+/// label. The helper `mime_for_uri` is wired into `read_resource`.
+#[test]
+fn resource_mime_type_describes_the_file() {
+    let server = ServerHandle::start();
+    initialize(&server);
+    notify_initialized(&server);
+
+    for (uri, expected) in [
+        (
+            "skill://worst-day-ever/scripts/wde_config.json",
+            "application/json",
+        ),
+        (
+            "skill://worst-day-ever/assets/terminal.svg",
+            "image/svg+xml",
+        ),
+        ("skill://worst-day-ever/SKILL.md", "text/markdown"),
+    ] {
+        let resp = server.call(&format!(
+            r#"{{"jsonrpc":"2.0","id":14,"method":"resources/read","params":{{"uri":"{}"}}}}"#,
+            uri
+        ));
+        let v = parse_json(&resp);
+        assert_eq!(
+            v["result"]["contents"][0]["mimeType"], expected,
+            "{uri} must be labelled with its real type; got: {v}"
+        );
+    }
+}
+
+/// The HTTP transport is reachable by any local process, so the assessment
+/// tool must not walk an arbitrary absolute path.
+#[test]
+fn project_path_outside_the_allowed_roots_is_rejected() {
+    let server = ServerHandle::start();
+    initialize(&server);
+    notify_initialized(&server);
+
+    let outside = std::env::temp_dir().to_string_lossy().to_string();
+    let resp = server.call(&format!(
+        r#"{{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{{"name":"worst_day_ever_assess","arguments":{{"project_path":"{}"}}}}}}"#,
+        outside
+    ));
+    let v = parse_json(&resp);
+    assert!(
+        !v["error"].is_null(),
+        "a project_path outside the allowed roots must be refused; got: {v}"
+    );
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("allowed roots"),
+        "the error must name the allowlist so the caller can fix it; got: {v}"
     );
 }

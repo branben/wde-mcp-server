@@ -23,11 +23,56 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("./skills"));
 
+    // The HTTP transport is reachable by any local process, so the assessment
+    // tool is confined: to WDE_ALLOWED_ROOTS when set, otherwise to the
+    // directory the server was launched from.
+    let allowed_roots = wde_mcp_server::allowed_roots_from_env("WDE_ALLOWED_ROOTS")
+        .or_else(|| std::env::current_dir().ok().map(|cwd| vec![cwd]));
+    match &allowed_roots {
+        Some(roots) => tracing::info!(
+            "assessment confined to: {}",
+            roots
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => tracing::warn!(
+            "assessment is UNRESTRICTED (no allowed root could be determined); \
+             set WDE_ALLOWED_ROOTS to confine it"
+        ),
+    }
+
+    // Spec 2026-07-28 requires servers to validate the Origin header and to
+    // answer 403 when it is present and invalid. rmcp leaves `allowed_origins`
+    // empty by default, which skips the check entirely, so opt in explicitly.
+    let allowed_origins: Vec<String> = std::env::var("WDE_ALLOWED_ORIGINS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|origins| !origins.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                "http://localhost:*".to_string(),
+                "http://127.0.0.1:*".to_string(),
+            ]
+        });
+    tracing::info!("allowed Origins: {}", allowed_origins.join(", "));
+
     let root_for_factory = root.clone();
+    let roots_for_factory = allowed_roots.clone();
     let service: StreamableHttpService<WdeServer, LocalSessionManager> = StreamableHttpService::new(
-        move || WdeServer::from_root(&root_for_factory).map_err(std::io::Error::other),
+        move || {
+            WdeServer::from_root_with_allowed_roots(&root_for_factory, roots_for_factory.clone())
+                .map_err(std::io::Error::other)
+        },
         Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
+        StreamableHttpServerConfig::default().with_allowed_origins(allowed_origins),
     );
 
     let app = axum::Router::new().nest_service("/mcp", service);

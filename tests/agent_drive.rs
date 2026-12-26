@@ -94,3 +94,64 @@ fn every_advertised_resource_is_readable() {
         );
     }
 }
+
+/// The MIME type must describe the actual file. A hardcoded `text/markdown`
+/// label lies to the client about JSON, SVG and Python resources.
+#[test]
+fn mime_type_follows_the_file_extension() {
+    assert_eq!(
+        wde_mcp_server::mime_for_uri("skill://worst-day-ever/SKILL.md"),
+        "text/markdown"
+    );
+    assert_eq!(
+        wde_mcp_server::mime_for_uri("skill://worst-day-ever/scripts/wde_config.json"),
+        "application/json"
+    );
+    assert_eq!(
+        wde_mcp_server::mime_for_uri("skill://worst-day-ever/assets/terminal.svg"),
+        "image/svg+xml"
+    );
+    assert_eq!(
+        wde_mcp_server::mime_for_uri("skill://worst-day-ever/scripts/render_report.py"),
+        "text/x-python"
+    );
+}
+
+/// With an allowlist configured, the assessment tool must not be able to walk
+/// an arbitrary absolute path. Canonicalization matters: `..` segments and
+/// symlinks must not escape a permitted root.
+#[test]
+fn allowed_roots_confine_the_assessment_tool() {
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let server =
+        WdeServer::from_root_with_allowed_roots(skill_root(), Some(vec![repo.to_path_buf()]))
+            .expect("load skills");
+
+    assert!(
+        server.project_path_is_allowed(repo),
+        "the allowed root itself must be permitted"
+    );
+    assert!(
+        server.project_path_is_allowed(&repo.join("skills")),
+        "a directory inside an allowed root must be permitted"
+    );
+    assert!(
+        !server.project_path_is_allowed(std::path::Path::new("/")),
+        "the filesystem root must never be permitted"
+    );
+    assert!(
+        !server.project_path_is_allowed(std::path::Path::new("/etc")),
+        "a directory outside every allowed root must be refused"
+    );
+    assert!(
+        !server.project_path_is_allowed(&repo.join("..")),
+        "a parent directory must not be permitted by a child root"
+    );
+}
+
+/// No allowlist means unrestricted — the stdio transport trusts its parent.
+#[test]
+fn no_allowlist_means_unrestricted() {
+    let server = WdeServer::from_root(skill_root()).expect("load skills");
+    assert!(server.project_path_is_allowed(std::path::Path::new("/")));
+}
