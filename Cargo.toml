@@ -2,6 +2,18 @@
 name = "wde-mcp-server"
 version = "0.1.0"
 edition = "2024"
+description = "MCP server exposing the Worst Day Ever adversarial stress-testing skill: 8 attack dimensions, severity-ranked disaster reports."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/branben/wde-mcp-server"
+homepage = "https://github.com/branben/wde-mcp-server"
+keywords = ["mcp", "model-context-protocol", "adversarial", "stress-testing", "security"]
+categories = ["development-tools::testing", "command-line-utilities"]
+# NOTE: publishing to crates.io is blocked while `rmcp` is a git dependency
+# (crates.io rejects published crates that depend on a git branch). See
+# docs/onboarding.md — the prebuilt-binary path is the supported distribution.
+# No `exclude` list: it only affects `cargo package`, which cannot succeed while
+# that git dependency stands, so it would be dead config.
 
 [lib]
 name = "wde_mcp_server"

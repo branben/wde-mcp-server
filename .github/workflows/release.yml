@@ -1,0 +1,164 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (without the leading v)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      # Resolve from the ref type, not from a hardcoded branch name: a dispatch
+      # run on any branch other than `main` used to produce a nonsense tag.
+      - name: Resolve version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="${{ inputs.version }}"
+          fi
+          if [[ -z "$version" ]]; then
+            echo "::error::no version resolved — push a v* tag or pass the dispatch input"
+            exit 1
+          fi
+          echo "value=$version" >>"$GITHUB_OUTPUT"
+
+      - name: Build release binaries
+        run: cargo build --release --bins --target ${{ matrix.target }}
+
+      - name: Package tarball and checksum
+        run: |
+          bash scripts/package_release.sh \
+            "${{ steps.version.outputs.value }}" \
+            "${{ matrix.target }}" \
+            --out dist
+
+      # Prove the artifact installs and runs before publishing it. An installer
+      # that has never been executed is a claim, not a feature.
+      - name: Installer smoke test
+        env:
+          WDE_TARGET: ${{ matrix.target }}
+        run: |
+          sandbox="$(mktemp -d)"
+          export HOME="$sandbox"
+          export WDE_BASE_URL="file://$PWD/dist"
+          export WDE_INSTALL_DIR="$sandbox/share/wde"
+          bash install.sh \
+            --version "${{ steps.version.outputs.value }}" \
+            --client claude-desktop \
+            --roots "$sandbox/project"
+          test -x "$WDE_INSTALL_DIR/bin/wde-mcp-stdio"
+          test -d "$WDE_INSTALL_DIR/skills/worst-day-ever"
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+            >"$sandbox/handshake.jsonl"
+          "$WDE_INSTALL_DIR/bin/wde-mcp-stdio" "$WDE_INSTALL_DIR/skills" \
+            <"$sandbox/handshake.jsonl" >"$sandbox/out.json" 2>/dev/null || true
+          grep -q '"name":"wde-mcp-server"' "$sandbox/out.json"
+          echo "installed binary answered initialize"
+
+      - name: Upload packaged assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  # One job creates the release and publishes every asset.
+  #
+  # Publishing used to happen inside the build matrix, which raced: two jobs
+  # could both see "no release yet" and both call `gh release create`. The loser
+  # exited non-zero at that step, so it never reached its upload — the release
+  # shipped silently incomplete. Creating the release exactly once, after every
+  # build has succeeded, removes the race. The asset-count check below turns a
+  # dropped matrix job into a hard failure instead of a partial release.
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="v${{ inputs.version }}"
+          fi
+          if [[ -z "$tag" || "$tag" == "v" ]]; then
+            echo "::error::no tag resolved — push a v* tag or pass the dispatch input"
+            exit 1
+          fi
+          echo "value=$tag" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify every asset is present
+        run: |
+          shopt -s nullglob
+          tarballs=(dist/*.tar.gz)
+          sums=(dist/*.tar.gz.sha256)
+          if (( ${#tarballs[@]} == 0 )); then
+            echo "::error::no tarballs were downloaded"
+            exit 1
+          fi
+          if (( ${#tarballs[@]} != ${#sums[@]} )); then
+            echo "::error::${#tarballs[@]} tarballs but ${#sums[@]} checksums"
+            exit 1
+          fi
+          ls -la dist/
+
+      - name: Publish assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.tag.outputs.value }}"
+          gh release view "$tag" >/dev/null 2>&1 ||
+            gh release create "$tag" --title "$tag" --generate-notes
+          gh release upload "$tag" dist/* --clobber
+          gh release view "$tag" --json assets --jq '.assets[].name'
